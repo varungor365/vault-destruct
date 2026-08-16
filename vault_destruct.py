@@ -11,13 +11,14 @@ import getpass
 import json
 import secrets
 import hashlib
-from base64 import b64encode, b64decode
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2
+import hmac
 import sqlite3
-from datetime import datetime
-import ctypes
+from base64 import b64decode, b64encode
+from datetime import datetime, timezone
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 class VaultDestruct:
     def __init__(self, vault_file="vault.db"):
@@ -29,13 +30,18 @@ class VaultDestruct:
         
     def derive_key(self, master_password, salt):
         """Derive encryption key from master password"""
-        kdf = PBKDF2(
+        kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,
             salt=salt,
-            iterations=600000,  # High iteration count for security
+            iterations=600000,
         )
         return kdf.derive(master_password.encode())
+
+    @staticmethod
+    def _verifier(key):
+        """Create a non-reversible verifier bound to the derived key."""
+        return hmac.new(key, b"vault-destruct-verifier", hashlib.sha256).hexdigest()
     
     def secure_delete_key(self):
         """Securely wipe encryption key from memory"""
@@ -80,9 +86,9 @@ class VaultDestruct:
         c.execute("INSERT INTO metadata VALUES ('salt', ?)", 
                   (b64encode(self.salt).decode(),))
         
-        # Store password hash for verification
-        pw_hash = hashlib.sha256(master_password.encode()).hexdigest()
-        c.execute("INSERT INTO metadata VALUES ('master_hash', ?)", (pw_hash,))
+        # Store a verifier derived from the slow KDF, never a fast password hash.
+        verifier = self._verifier(self.key)
+        c.execute("INSERT INTO metadata VALUES ('master_verifier', ?)", (verifier,))
         
         # Store attempt counter
         c.execute("INSERT INTO metadata VALUES ('attempts', '0')")
@@ -114,18 +120,29 @@ class VaultDestruct:
         
         self.salt = b64decode(result[0])
         
-        # Get stored password hash
+        # New vaults store a KDF-bound verifier. A legacy fast hash is accepted
+        # only to permit one-time migration of older local vaults.
+        c.execute("SELECT value FROM metadata WHERE key='master_verifier'")
+        verifier_row = c.fetchone()
         c.execute("SELECT value FROM metadata WHERE key='master_hash'")
-        stored_hash = c.fetchone()[0]
+        legacy_hash_row = c.fetchone()
         
         # Get attempt counter
         c.execute("SELECT value FROM metadata WHERE key='attempts'")
         attempts = int(c.fetchone()[0])
         
-        # Check password
-        provided_hash = hashlib.sha256(master_password.encode()).hexdigest()
-        
-        if provided_hash != stored_hash:
+        # Derive once and compare in constant time.
+        candidate_key = self.derive_key(master_password, self.salt)
+        candidate_verifier = self._verifier(candidate_key)
+        if verifier_row:
+            valid_password = hmac.compare_digest(candidate_verifier, verifier_row[0])
+        elif legacy_hash_row:
+            legacy_candidate = hashlib.sha256(master_password.encode()).hexdigest()
+            valid_password = hmac.compare_digest(legacy_candidate, legacy_hash_row[0])
+        else:
+            valid_password = False
+
+        if not valid_password:
             attempts += 1
             c.execute("UPDATE metadata SET value=? WHERE key='attempts'", (str(attempts),))
             conn.commit()
@@ -142,13 +159,15 @@ class VaultDestruct:
                 self.self_destruct(conn)
                 return False
         
-        # Correct password - reset attempts
+        # Correct password - reset attempts and migrate legacy metadata.
         c.execute("UPDATE metadata SET value='0' WHERE key='attempts'")
+        if not verifier_row:
+            c.execute("INSERT OR REPLACE INTO metadata VALUES ('master_verifier', ?)", (candidate_verifier,))
+            c.execute("DELETE FROM metadata WHERE key='master_hash'")
         conn.commit()
         conn.close()
-        
-        # Derive key
-        self.key = self.derive_key(master_password, self.salt)
+
+        self.key = candidate_key
         
         print("[+] Vault unlocked successfully!")
         return True
@@ -193,11 +212,10 @@ class VaultDestruct:
         # Delete file
         os.remove(self.vault_file)
         
+        self.key = None
         print("[!] VAULT DESTROYED!")
-        print("[!] All passwords have been PERMANENTLY DELETED.")
-        print("[!] Recovery is IMPOSSIBLE.")
-        
-        sys.exit(1)
+        print("[!] Vault records were deleted and the file was overwritten on a best-effort basis.")
+        print("[!] Filesystem snapshots, backups, and forensic recovery are outside this program's control.")
     
     def add_password(self, service, username, password):
         """Add password to vault"""
@@ -215,7 +233,7 @@ class VaultDestruct:
         conn = sqlite3.connect(self.vault_file)
         c = conn.cursor()
         
-        timestamp = datetime.now().isoformat()
+        timestamp = datetime.now(timezone.utc).isoformat()
         
         c.execute('''INSERT INTO passwords 
                      (service, username, encrypted_password, nonce, created_at, modified_at)
@@ -314,10 +332,10 @@ class VaultDestruct:
         print("[+] Vault locked. Encryption key wiped from memory.")
 
 
-def interactive_mode():
-    """Interactive CLI for vault management"""
-    
-    vault = VaultDestruct()
+def interactive_mode(vault_file="vault.db"):
+    """Interactive CLI for vault management."""
+
+    vault = VaultDestruct(vault_file)
     
     print("="*60)
     print("VaultDestruct - Self-Destructing Password Manager")
@@ -417,4 +435,4 @@ if __name__ == "__main__":
     
     args = parser.parse_args()
     
-    interactive_mode()
+    interactive_mode(args.vault)

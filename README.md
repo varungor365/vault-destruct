@@ -237,3 +237,12 @@ This tool provides strong encryption but no software is 100% secure.
 ---
 
 *Secure password management with self-destruct protection.* 🔐💥
+
+
+## Status and limitations
+
+This is a local research and portfolio project, not a replacement for a professionally reviewed password manager. It uses authenticated encryption for vault entries and a password-derived key verifier; it does not eliminate risks from compromised hosts, memory capture, filesystem snapshots, backups, or malware.
+
+The self-destruct path is a best-effort application-level deletion routine. Filesystem journaling, snapshots, cloud backups, and forensic recovery are outside the program’s control. Keep an independent, encrypted backup if the stored data matters.
+
+The command-line `--vault` option selects the vault database path. Use a path with permissions restricted to the current user, and never place a vault in a shared or synchronized directory without understanding the risks.
